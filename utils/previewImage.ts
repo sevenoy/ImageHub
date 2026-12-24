@@ -1,6 +1,3 @@
-import type React from 'react';
-import type { CollageItem } from '../types';
-
 /**
  * Editor previews.
  *
@@ -21,33 +18,41 @@ export const fitWithin = (w: number, h: number, maxEdge: number) => {
   return { width: Math.max(1, Math.round(w * k)), height: Math.max(1, Math.round(h * k)), scaled: true };
 };
 
+export interface PreviewResult {
+  url: string | null;
+  /** width / height, when the browser could decode the file. */
+  ratio?: number;
+}
+
 /**
- * Returns a blob: URL of a downscaled JPEG, or null when no preview is needed
+ * `url` is a blob: URL of a downscaled copy, or null when no preview is needed
  * (already small) or the browser cannot decode the file (caller falls back to
  * the original).
  */
-export const createPreviewUrl = async (file: File, maxEdge = PREVIEW_MAX_EDGE): Promise<string | null> => {
-  if (typeof createImageBitmap !== 'function') return null;
+const createPreview = async (file: File, maxEdge = PREVIEW_MAX_EDGE): Promise<PreviewResult> => {
+  if (typeof createImageBitmap !== 'function') return { url: null };
   let bitmap: ImageBitmap | null = null;
+  let ratio: number | undefined;
   try {
     bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' } as ImageBitmapOptions);
+    ratio = bitmap.width / bitmap.height;
     const size = fitWithin(bitmap.width, bitmap.height, maxEdge);
-    if (!size.scaled) return null;
+    if (!size.scaled) return { url: null, ratio };
     const canvas = document.createElement('canvas');
     canvas.width = size.width;
     canvas.height = size.height;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, size.width, size.height);
+    if (!ctx) return { url: null, ratio };
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bitmap, 0, 0, size.width, size.height);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', PREVIEW_QUALITY));
+    // Only JPEG is certain to be opaque; PNG / WebP previews must keep transparency.
+    const mime = file.type === 'image/jpeg' ? 'image/jpeg' : 'image/webp';
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mime, PREVIEW_QUALITY));
     canvas.width = canvas.height = 1; // release the backing store right away
-    return blob ? URL.createObjectURL(blob) : null;
+    return { url: blob ? URL.createObjectURL(blob) : null, ratio };
   } catch {
-    return null;
+    return { url: null, ratio };
   } finally {
     bitmap?.close();
   }
@@ -81,39 +86,5 @@ export const revokeLater = (...urls: Array<string | undefined>) => {
   window.setTimeout(() => blobs.forEach((u) => URL.revokeObjectURL(u)), 1500);
 };
 
-/** Pure state update used when a preview finishes: only applies if the item still holds the same original. */
-export const applyPreview = (
-  items: CollageItem[],
-  id: string,
-  originalUrl: string,
-  previewUrl: string | null,
-): CollageItem[] => {
-  let applied = false;
-  const next = items.map((item) => {
-    if (item.id !== id || item.url !== originalUrl) return item;
-    applied = true;
-    return { id: item.id, url: item.url, ...(previewUrl ? { previewUrl } : {}) };
-  });
-  return applied ? next : items;
-};
-
-/**
- * Generate a preview in the background (2 at a time) and attach it to the item.
- * If the item was replaced/removed meanwhile the preview is discarded and revoked.
- */
-export const attachPreview = (
-  file: File,
-  id: string,
-  originalUrl: string,
-  setItems: React.Dispatch<React.SetStateAction<CollageItem[]>>,
-  getItems: () => CollageItem[],
-) => {
-  void schedule(() => createPreviewUrl(file)).then((previewUrl) => {
-    const stillThere = getItems().some((i) => i.id === id && i.url === originalUrl);
-    if (!stillThere) {
-      if (previewUrl) revokeLater(previewUrl);
-      return;
-    }
-    setItems((prev) => applyPreview(prev, id, originalUrl, previewUrl));
-  });
-};
+/** Preview (null = show the original) and proportions; at most two are generated at a time. */
+export const queuePreview = (file: File): Promise<PreviewResult> => schedule(() => createPreview(file));

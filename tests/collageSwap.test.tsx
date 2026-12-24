@@ -2,15 +2,19 @@ import React, { act, useState } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CollageGrid } from '../components/CollageGrid';
-import { CollageItem, LayoutType } from '../types';
-import { replaceItemUrl, swapItemsById } from '../utils/collageSwap';
+import type { CollageItem, MediaMap } from '../types';
+import { swapItemsById } from '../utils/collageSwap';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 const make = (): CollageItem[] =>
   ['a', 'b', 'c', 'd'].map((k) => ({ id: `id-${k}`, url: `https://img.test/${k}.png` }));
 
-describe('swapItemsById / replaceItemUrl', () => {
+const replaceUrl = (items: CollageItem[], id: string, url: string) => items.map((i) => (i.id === id ? { ...i, url } : i));
+const place = (items: CollageItem[]) => items.map((i, n) => ({ id: i.id, x: (n % 2) * 100, y: Math.floor(n / 2) * 100, w: 100, h: 100 }));
+const base = { media: {} as MediaMap, scale: 1, onSwap: () => {}, onReplaceFile: () => {}, onAdd: () => {}, onEdit: () => {}, onRatio: () => {}, editingId: null, onEditingChange: () => {}, borderRadius: 0 };
+
+describe('swapItemsById', () => {
   it('swaps exactly two items and leaves the rest untouched', () => {
     const items = make();
     const next = swapItemsById(items, 'id-a', 'id-c');
@@ -25,41 +29,41 @@ describe('swapItemsById / replaceItemUrl', () => {
     expect(swapItemsById(items, 'id-a', 'id-a')).toBe(items);
     expect(swapItemsById(items, 'id-a', 'nope')).toBe(items);
   });
-
-  it('replace only changes the url of one item', () => {
-    const items = make();
-    const next = replaceItemUrl(items, 'id-b', 'blob:new');
-    expect(next.map((i) => i.id)).toEqual(items.map((i) => i.id));
-    expect(next.map((i) => i.url)).toEqual([items[0].url, 'blob:new', items[2].url, items[3].url]);
-  });
 });
 
 describe('CollageGrid click-to-swap', () => {
   let host: HTMLDivElement;
   let root: Root;
+  let initial: CollageItem[];
+  const onAdd = vi.fn();
 
-  const Harness: React.FC<{ exportMode?: boolean }> = ({ exportMode = false }) => {
-    const [items, setItems] = useState<CollageItem[]>(make());
+  const Harness: React.FC = () => {
+    const [items, setItems] = useState<CollageItem[]>(initial);
+    const [editingId, setEditingId] = useState<string | null>(null);
     return (
       <CollageGrid
+        {...base}
         items={items}
-        layout={LayoutType.GRID_2X2}
-        setItems={setItems}
-        onReplaceFile={(id, file) => setItems((prev) => replaceItemUrl(prev, id, URL.createObjectURL(file)))}
-        gap={3}
-        borderRadius={6}
-        isExportMode={exportMode}
+        cells={place(items)}
+        onSwap={(a, b) => setItems((prev) => swapItemsById(prev, a, b))}
+        onReplaceFile={(id, file) => setItems((prev) => replaceUrl(prev, id, URL.createObjectURL(file)))}
+        onAdd={onAdd}
+        onEdit={(id, edit) => setItems((prev) => prev.map((i) => (i.id === id ? { ...i, edit } : i)))}
+        editingId={editingId}
+        onEditingChange={setEditingId}
       />
     );
   };
 
-  const render = (exportMode = false) => act(() => root.render(<Harness exportMode={exportMode} />));
+  const render = () => act(() => root.render(<Harness />));
   const cards = () => Array.from(host.querySelectorAll<HTMLElement>('[data-testid="photo-card"]'));
   const click = (el: Element) => act(() => (el as HTMLElement).click());
   const order = () => Array.from(host.querySelectorAll('img')).map((i) => i.getAttribute('src')!.slice(-5, -4));
   const hint = () => host.querySelector('[data-testid="swap-hint"]');
 
   beforeEach(() => {
+    initial = make();
+    onAdd.mockClear();
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
@@ -205,32 +209,50 @@ describe('CollageGrid click-to-swap', () => {
     expect(host.querySelector('img')!.getAttribute('src')).toBe('https://img.test/a.png');
   });
 
-  it('export mode renders no selection UI, hints or replace buttons', () => {
+  it('an empty cell asks for photos, and accepts a photo moved into it', () => {
+    initial = [...make().slice(0, 3), { id: 'id-d', url: '' }];
     render();
+    click(cards()[3]);
+    expect(onAdd).toHaveBeenCalledWith('id-d');
+    expect(cards()[3].dataset.selected).toBe('false');
+
     click(cards()[0]);
-    expect(hint()).not.toBeNull();
-    act(() => root.render(<Harness exportMode />));
-    // Same Harness instance: selection state is still set, but export mode must hide all UI.
-    expect(host.querySelector('[data-export-ignore]')).toBeNull();
-    expect(host.querySelector('[data-testid="replace-image"]')).toBeNull();
-    expect(hint()).toBeNull();
-    expect(host.querySelectorAll('img').length).toBe(4);
+    click(cards()[3]);
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(cards().map((c) => c.querySelector('img')?.getAttribute('src')?.slice(-5, -4) ?? '-')).toEqual(['-', 'b', 'c', 'a']);
   });
-  it('editor renders the light preview; export mode renders the original; loading shows a placeholder', () => {
+
+  it('while adjusting a photo, clicking another one adjusts that instead of swapping', () => {
+    render();
+    act(() => { cards()[1].dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
+    expect(cards()[1].getAttribute('aria-label')).toContain('正在调整');
+    click(cards()[2]);
+    expect(cards()[2].getAttribute('aria-label')).toContain('正在调整');
+    expect(order()).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('shows the light preview, a placeholder while loading, and a clear message when a file cannot be shown', () => {
     const items: CollageItem[] = [
-      { id: 'p', url: 'blob:original-p', previewUrl: 'blob:preview-p' },
-      { id: 'q', url: 'blob:original-q', loading: true },
+      { id: 'p', url: 'blob:original-p' },
+      { id: 'q', url: 'blob:original-q' },
       { id: 'r', url: 'https://img.test/r.png' }, // no preview: falls back to url
     ];
-    const View: React.FC<{ exportMode: boolean }> = ({ exportMode }) => (
-      <CollageGrid items={items} layout={LayoutType.GRID_3X3} setItems={() => {}} onReplaceFile={() => {}} gap={0} borderRadius={0} isExportMode={exportMode} />
+    const media: MediaMap = { 'blob:original-p': { previewUrl: 'blob:preview-p' }, 'blob:original-q': { loading: true } };
+    const View: React.FC<{ list: CollageItem[] }> = ({ list }) => (
+      <CollageGrid {...base} items={list} media={media} cells={place(list)} />
     );
-    act(() => root.render(<View exportMode={false} />));
-    expect(Array.from(host.querySelectorAll('img')).map((i) => i.getAttribute('src'))).toEqual(['blob:preview-p', 'https://img.test/r.png']);
+    const srcs = () => Array.from(host.querySelectorAll('img')).map((i) => i.getAttribute('src'));
+    act(() => root.render(<View list={items} />));
+    expect(srcs()).toEqual(['blob:preview-p', 'https://img.test/r.png']);
     expect(host.textContent).toContain('处理中');
 
-    act(() => root.render(<View exportMode />));
-    expect(Array.from(host.querySelectorAll('img')).map((i) => i.getAttribute('src'))).toEqual(['blob:original-p', 'blob:original-q', 'https://img.test/r.png']);
-    expect(host.textContent).not.toContain('处理中');
+    act(() => { host.querySelectorAll('img')[1].dispatchEvent(new Event('error')); });
+    expect(srcs()).toEqual(['blob:preview-p']);
+    expect(host.textContent).toContain('无法显示');
+
+    // Replacing the file clears the message.
+    act(() => root.render(<View list={[items[0], items[1], { id: 'r', url: 'blob:new-r' }]} />));
+    expect(srcs()).toEqual(['blob:preview-p', 'blob:new-r']);
+    expect(host.textContent).not.toContain('无法显示');
   });
 });

@@ -22,6 +22,7 @@ export type DirectoryHandleLike = {
   values(): AsyncIterable<FileSystemHandleLike>;
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<DirectoryHandleLike>;
   getFileHandle(name: string, options?: { create?: boolean }): Promise<FileHandleLike>;
+  removeEntry?: (name: string) => Promise<void>;
 };
 
 type FileSystemHandleLike =
@@ -44,6 +45,7 @@ export type FileHandleLike = {
   createWritable?: () => Promise<{
     write(data: Blob | BufferSource | string): Promise<void>;
     close(): Promise<void>;
+    abort?: () => Promise<void>;
   }>;
 };
 
@@ -339,7 +341,7 @@ const getOutputFormat = (file: File) => {
   return { mime: 'image/jpeg', extension: 'jpg', quality: 0.95 };
 };
 
-const getReadableContrastStroke = (hexColor: string) => {
+export const getReadableContrastStroke = (hexColor: string) => {
   const normalized = hexColor.replace('#', '');
   if (normalized.length !== 6) return 'rgba(15, 23, 42, 0.75)';
   const r = parseInt(normalized.slice(0, 2), 16);
@@ -405,7 +407,9 @@ export const renderWatermarkedImage = async (
     const canvas = document.createElement('canvas');
     canvas.width = sourceImage.width;
     canvas.height = sourceImage.height;
-    const ctx = canvas.getContext('2d', { alpha: true });
+    // CPU canvas: the result is read back right away for encoding, and a GPU copy of a
+    // 30 MP photo costs over 100 MB each plus the transfer.
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('当前浏览器无法创建 Canvas');
 
     ctx.imageSmoothingEnabled = true;
@@ -560,8 +564,15 @@ export const writeBlobToDirectory = async (
   const fileHandle = await directory.getFileHandle(availableName, { create: true });
   if (!fileHandle.createWritable) throw new Error('当前输出文件夹没有写入权限');
   const writable = await fileHandle.createWritable();
-  await writable.write(blob);
-  await writable.close();
+  try {
+    await writable.write(blob);
+    await writable.close();
+  } catch (error) {
+    // e.g. disk full: do not leave behind the empty file created just above.
+    await writable.abort?.().catch(() => undefined);
+    await directory.removeEntry?.(availableName).catch(() => undefined);
+    throw error;
+  }
   return [...directories, availableName].join('/');
 };
 
@@ -588,7 +599,8 @@ export const downloadBlob = (blob: Blob, fileName: string) => {
   link.href = url;
   link.download = fileName;
   link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // Large archives can still be saving after a second; an early revoke would cut them off.
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 };
 
 export const createZipBuilder = () => new ZipBuilder();

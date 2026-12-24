@@ -97,6 +97,31 @@ export async function decodeImageForCanvas(blob: Blob, signal?: AbortSignal): Pr
   return decodeWithHtmlImage(blob, signal);
 }
 
+/** JPEG / PNG / WebP file signature. */
+const hasKnownImageSignature = async (blob: Blob): Promise<boolean> => {
+  try {
+    const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+    const ascii = (from: number, to: number) => String.fromCharCode(...head.subarray(from, to));
+    return (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff)
+      || (head[0] === 0x89 && ascii(1, 4) === 'PNG')
+      || (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP');
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Import-time check. Reading a few header bytes is enough for real photos: fully
+ * decoding every camera original (>100 MB each) just to throw it away made large
+ * imports slow. Anything unrecognised still gets a real decode, and a photo with
+ * a good header but damaged content is reported as failed when it is processed.
+ */
+export async function isLikelyDecodable(blob: Blob, signal?: AbortSignal): Promise<boolean> {
+  throwIfAborted(signal);
+  if (await hasKnownImageSignature(blob)) return true;
+  return validateImageDecode(blob, signal);
+}
+
 export async function validateImageDecode(blob: Blob, signal?: AbortSignal): Promise<boolean> {
   try {
     const decoded = await decodeImageForCanvas(blob, signal);

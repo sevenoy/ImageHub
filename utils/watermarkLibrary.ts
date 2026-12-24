@@ -49,9 +49,10 @@ const runStoreRequest = async <T>(
       const store = transaction.objectStore(storeName);
       const request = createRequest(store);
 
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error || new Error('常用水印库操作失败'));
-      transaction.onerror = () => reject(transaction.error || new Error('常用水印库事务失败'));
+      // Only a completed transaction is really on disk; a full quota aborts it after onsuccess.
+      transaction.oncomplete = () => resolve(request.result);
+      transaction.onerror = () => reject(transaction.error || request.error || new Error('常用水印库操作失败'));
+      transaction.onabort = () => reject(transaction.error || new Error('常用水印库写入失败，浏览器存储空间可能不足'));
     });
   } finally {
     db.close();

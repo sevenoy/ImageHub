@@ -85,6 +85,27 @@ describe('local image classification', () => {
     expect(result.stats.decodeFailedCount).toBe(1);
     expect(result.stats.errorCount).toBe(0);
   });
+
+  it('accepts photos by file signature without decoding them, and still decodes unknown content', async () => {
+    const decode = vi.fn().mockResolvedValue({ width: 1, height: 1, close: vi.fn() });
+    vi.stubGlobal('createImageBitmap', decode);
+    const bytes = (name: string, ...head: number[]) =>
+      new File([new Uint8Array([...head, ...new Array(12).fill(0)])], name, { type: 'image/jpeg', lastModified: 1 });
+
+    const known = await readImagesFromFileList([bytes('a.jpg', 0xff, 0xd8, 0xff), bytes('b.png', 0x89, 0x50, 0x4e, 0x47)], 'files');
+    expect(known.items).toHaveLength(2);
+    expect(decode).not.toHaveBeenCalled();
+
+    const renamed = await readImagesFromFileList([bytes('really-avif.jpg', 0, 0, 0, 0x20)], 'files');
+    expect(renamed.items).toHaveLength(1);
+    expect(decode).toHaveBeenCalledOnce();
+  });
+
+  it('stops when the import is cancelled', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(readImagesFromFileList([makeFile('a.jpg')], 'files', { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+  });
 });
 
 describe('shared image decoder', () => {

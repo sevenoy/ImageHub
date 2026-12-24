@@ -1,4 +1,4 @@
-import { validateImageDecode } from './imageDecode';
+import { isLikelyDecodable } from './imageDecode';
 
 export type LocalImageReadMode = 'webkitdirectory' | 'showDirectoryPicker' | 'files';
 
@@ -217,7 +217,7 @@ export const classifyInputFile = (relativePath: unknown, file: Pick<File, 'name'
   return { kind: 'unsupported', reason: 'unsupported_format' };
 };
 
-export const canDecodeImage = (file: File, signal?: AbortSignal) => validateImageDecode(file, signal);
+export const canDecodeImage = (file: File, signal?: AbortSignal) => isLikelyDecodable(file, signal);
 
 const makeItem = (file: File, relativePath: string, createObjectUrls: boolean): LocalImageItem => ({
   id: makeImageId(relativePath, file),
@@ -319,7 +319,7 @@ const buildResult = async (
     imageCandidates.push({ file, relativePath });
   }
 
-  // Second phase: bounded batches of four shared-decoder validations.
+  // Second phase: bounded batches of four header checks (full decode only when unrecognised).
   for (let start = 0; start < imageCandidates.length; start += 4) {
     abortIfNeeded(options.signal);
     const batch = imageCandidates.slice(start, start + 4);

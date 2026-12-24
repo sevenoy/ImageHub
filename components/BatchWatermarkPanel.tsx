@@ -23,12 +23,14 @@ import {
   BatchWatermarkType,
   DirectoryHandleLike,
   LoadedCanvasImage,
+  RenderWatermarkResult,
   createZipBuilder,
   DEFAULT_MAX_BATCH_IMAGES,
   downloadBlob,
   ensureDirectory,
   getEntryFile,
   getFittedTextWatermarkFontSize,
+  getReadableContrastStroke,
   loadCanvasImage,
   makeOutputRelativePath,
   makeUniqueZipPath,
@@ -39,6 +41,7 @@ import {
 } from '../utils/batchWatermark';
 import {
   ImageFileItem,
+  LocalImageReadResult,
   LocalImageReadStats,
   canUseFileSystemAccessDirectory,
   pickSourceDirectory,
@@ -117,6 +120,8 @@ const acceptedImageTypes = 'image/jpeg,image/png,image/webp';
 const acceptedImageExtensions = 'image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp';
 const maxZipFallbackImages = 200;
 const maxStatusErrors = 60;
+/** One photo is encoded/written while the next is already decoding. Higher only costs memory (~250 MB per 30 MP photo). */
+const maxRendersInFlight = 2;
 const defaultImageConfig = { opacity: 0.85, scalePercent: 60 };
 const defaultPosition = { x: 0.5, y: 0.15 };
 
@@ -244,7 +249,6 @@ export const BatchWatermarkPanel: React.FC = () => {
   const [isProcessing, setIsProcessing] = useState(false);
   const [resultDrawerOpen, setResultDrawerOpen] = useState(false);
   const [isReadingFolder, setIsReadingFolder] = useState(false);
-  const [isReadingAdvancedFolder, setIsReadingAdvancedFolder] = useState(false);
   const [showErrors, setShowErrors] = useState(false);
   const [nativeDebug, setNativeDebug] = useState<NativeFolderInputDebug | null>(null);
   const [debugCopyStatus, setDebugCopyStatus] = useState('');
@@ -471,15 +475,19 @@ export const BatchWatermarkPanel: React.FC = () => {
     return () => observer.disconnect();
   }, [previewImageUrl, updatePreviewImageRect]);
 
+  useEffect(() => () => {
+    if (watermarkImageUrl) URL.revokeObjectURL(watermarkImageUrl);
+  }, [watermarkImageUrl]);
+
+  // Unmount only: choosing another watermark must not abort a running import or batch.
   useEffect(() => {
     return () => {
-      if (watermarkImageUrl) URL.revokeObjectURL(watermarkImageUrl);
       revokePreviewObjectUrl();
       abortControllerRef.current?.abort();
       scanAbortControllerRef.current?.abort();
       revokeImageFileItemUrls(imageItemsRef.current);
     };
-  }, [revokePreviewObjectUrl, watermarkImageUrl]);
+  }, [revokePreviewObjectUrl]);
 
   useEffect(() => {
     if (!resultDrawerOpen) return;
@@ -503,6 +511,7 @@ export const BatchWatermarkPanel: React.FC = () => {
     clearPreviewDisplay();
     setReadStats(emptyReadStats);
     setStatus(emptyStatus);
+    setOutputSummary(null);
     setDebugCopyStatus('');
     setShowNativeDebugJson(false);
   }, [clearPreviewDisplay]);
@@ -542,80 +551,68 @@ export const BatchWatermarkPanel: React.FC = () => {
     return nextEntries;
   }, []);
 
-  const handleImageInput = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = event.currentTarget.files;
-    if (!files) return;
-    const stableFiles = Array.from(files as ArrayLike<File>);
-    event.currentTarget.value = '';
-    void (async () => {
-      clearSelectedImages();
-      const result = await readImagesFromFileList(stableFiles, 'files', { createObjectUrls: false });
-      if (!result.items.length) {
-        setNativeDebug(createNativeFolderInputDebug('batch-watermark', folderInputRef.current, stableFiles, result, 0, null));
+  /** Shared by all three pickers. A newer import (or 取消读取) aborts the one still running. */
+  const importImages = useCallback(async (
+    read: (signal: AbortSignal) => Promise<LocalImageReadResult>,
+    pickedFiles: File[] | null = null
+  ) => {
+    clearSelectedImages();
+    const controller = new AbortController();
+    scanAbortControllerRef.current = controller;
+    setIsReadingFolder(true);
+    setSourceLabel('正在读取照片…');
+
+    try {
+      const result = await read(controller.signal);
+      if (controller.signal.aborted) throw new DOMException('任务已取消', 'AbortError');
+
+      let nextEntries: BatchImageEntry[] = [];
+      if (result.items.length) {
+        nextEntries = applyImageReadResult(result.items, result.stats);
+      } else {
         setReadStats(result.stats);
         setSelectedSkipped(result.stats.skippedCount);
         setSourceLabel('未读取到支持的图片');
         setStatus({
           ...emptyStatus,
           skipped: result.stats.skippedCount,
-          errors: ['该文件夹中没有读取到支持的图片，请确认格式为 jpg/jpeg/png/webp，或查看浏览器权限。', ...result.stats.errors.slice(0, maxStatusErrors)],
+          warnings: result.stats.warnings,
+          errors: ['没有读取到支持的图片，请确认格式为 jpg/jpeg/png/webp，或查看浏览器权限。', ...result.stats.errors.slice(0, maxStatusErrors)],
         });
+      }
+      if (pickedFiles) {
+        setNativeDebug(createNativeFolderInputDebug(
+          'batch-watermark',
+          folderInputRef.current,
+          pickedFiles,
+          result,
+          nextEntries.length,
+          nextEntries[0]?.name || null
+        ));
+      }
+    } catch (error) {
+      if (scanAbortControllerRef.current !== controller) return; // replaced by a newer import
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        setSourceLabel('已取消读取');
         return;
       }
-      const nextEntries = applyImageReadResult(result.items, result.stats);
-      setNativeDebug(createNativeFolderInputDebug(
-        'batch-watermark',
-        folderInputRef.current,
-        stableFiles,
-        result,
-        nextEntries.length,
-        nextEntries[0]?.name || null
-      ));
-    })().catch((error) => {
-      clearSelectedImages();
-      setStatus((prev) => ({ ...prev, errors: [`选择图片失败：${getErrorMessage(error)}`] }));
-    });
+      setSourceLabel('读取失败');
+      setStatus({ ...emptyStatus, errors: [`读取照片失败：${getErrorMessage(error)}`] });
+    } finally {
+      if (scanAbortControllerRef.current === controller) {
+        scanAbortControllerRef.current = null;
+        setIsReadingFolder(false);
+      }
+    }
   }, [applyImageReadResult, clearSelectedImages]);
 
-  const handleFallbackFolderInput = useCallback((event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = event.currentTarget.files;
-    if (!files) return;
-    const stableFiles = Array.from(files as ArrayLike<File>);
+  const handleFileListInput = useCallback((event: React.ChangeEvent<HTMLInputElement>, mode: 'files' | 'webkitdirectory') => {
+    // Copy first: clearing the input empties its live FileList.
+    const files = Array.from((event.currentTarget.files || []) as ArrayLike<File>);
     event.currentTarget.value = '';
-    void (async () => {
-      clearSelectedImages();
-      setIsReadingFolder(true);
-      setSourceLabel('正在读取照片…');
-      const result = await readImagesFromFileList(stableFiles, 'webkitdirectory', { createObjectUrls: false });
-      if (!result.items.length) {
-        setNativeDebug(createNativeFolderInputDebug('batch-watermark', folderInputRef.current, stableFiles, result, 0, null));
-        setReadStats(result.stats);
-        setSelectedSkipped(result.stats.skippedCount);
-        setSourceLabel('未读取到支持的图片');
-        setStatus({
-          ...emptyStatus,
-          skipped: result.stats.skippedCount,
-          errors: ['该文件夹中没有读取到支持的图片，请确认格式为 jpg/jpeg/png/webp，或查看浏览器权限。', ...result.stats.errors.slice(0, maxStatusErrors)],
-        });
-        return;
-      }
-      const nextEntries = applyImageReadResult(result.items, result.stats);
-      setNativeDebug(createNativeFolderInputDebug(
-        'batch-watermark',
-        folderInputRef.current,
-        stableFiles,
-        result,
-        nextEntries.length,
-        nextEntries[0]?.name || null
-      ));
-    })().catch((error) => {
-      clearSelectedImages();
-      setNativeDebug(createNativeFolderInputDebug('batch-watermark', folderInputRef.current, stableFiles, null, 0, null));
-      setStatus((prev) => ({ ...prev, errors: [`选择文件夹失败：${getErrorMessage(error)}`] }));
-    }).finally(() => {
-      setIsReadingFolder(false);
-    });
-  }, [applyImageReadResult, clearSelectedImages]);
+    if (!files.length) return;
+    void importImages((signal) => readImagesFromFileList(files, mode, { signal, createObjectUrls: false }), files);
+  }, [importImages]);
 
   const handlePickSourceFolder = useCallback(async () => {
     folderInputRef.current?.click();
@@ -640,55 +637,17 @@ export const BatchWatermarkPanel: React.FC = () => {
       return;
     }
     try {
-      setIsReadingAdvancedFolder(true);
-      clearSelectedImages();
-      setSourceLabel('正在等待选择文件夹…');
-
+      // Pick first: cancelling the picker keeps the current selection.
       const directory = await pickSourceDirectory();
-      const controller = new AbortController();
-      scanAbortControllerRef.current = controller;
-
-      setSourceRootName(directory.name || '批量图片');
-      setSourceLabel('正在读取照片…');
-
-      const result = await readImagesFromDirectoryHandle(directory, {
-        signal: controller.signal,
-        createObjectUrls: false,
-        onProgress: () => {
-          setSourceLabel('正在读取照片…');
-        },
-      });
-
-      if (!result.items.length) {
-        setReadStats(result.stats);
-        setSelectedSkipped(result.stats.skippedCount);
-        setSourceLabel('未读取到支持的图片');
-        setStatus({
-          ...emptyStatus,
-          skipped: result.stats.skippedCount,
-          errors: ['该文件夹中没有读取到支持的图片，请确认格式为 jpg/jpeg/png/webp，或查看浏览器权限。', ...result.stats.errors],
-        });
-        return;
-      }
-
-      applyImageReadResult(result.items, result.stats);
+      await importImages((signal) => readImagesFromDirectoryHandle(directory, { signal, createObjectUrls: false }));
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        setSourceLabel('已取消读取');
-        return;
-      }
-      clearSelectedImages();
+      if (error instanceof DOMException && error.name === 'AbortError') return;
       setStatus((prev) => ({ ...prev, errors: [`选择文件夹失败：${getErrorMessage(error)}`] }));
-    } finally {
-      scanAbortControllerRef.current = null;
-      setIsReadingAdvancedFolder(false);
     }
-  }, [applyImageReadResult, clearSelectedImages, hasFileSystemAccess]);
+  }, [hasFileSystemAccess, importImages]);
 
   const cancelFolderScan = useCallback(() => {
     scanAbortControllerRef.current?.abort();
-    setIsReadingFolder(false);
-    setSourceLabel('正在停止扫描...');
   }, []);
 
   const handlePickOutputFolder = useCallback(async () => {
@@ -710,14 +669,12 @@ export const BatchWatermarkPanel: React.FC = () => {
     const file = event.target.files?.[0] || null;
     event.target.value = '';
     if (!file) return;
-
-    if (watermarkImageUrl) URL.revokeObjectURL(watermarkImageUrl);
     setWatermarkFile(file);
     setWatermarkImageUrl(URL.createObjectURL(file));
     setActiveSavedWatermarkId('');
     setWatermarkLibraryStatus('');
     setWatermarkType('image');
-  }, [watermarkImageUrl]);
+  }, []);
 
   const saveWatermarkToLocalLibrary = useCallback(async (file: File) => {
     try {
@@ -755,18 +712,16 @@ export const BatchWatermarkPanel: React.FC = () => {
     const file = event.currentTarget.files?.[0] || null;
     event.currentTarget.value = '';
     if (!file) return;
-    if (watermarkImageUrl) URL.revokeObjectURL(watermarkImageUrl);
     setWatermarkFile(file);
     setWatermarkImageUrl(URL.createObjectURL(file));
     setWatermarkType('image');
     void saveWatermarkToLocalLibrary(file);
-  }, [saveWatermarkToLocalLibrary, watermarkImageUrl]);
+  }, [saveWatermarkToLocalLibrary]);
 
   const applySavedWatermark = useCallback(async (item: SavedWatermark) => {
     try {
       if (!item.dataUrl) throw new Error('当前浏览器没有这个水印的本地副本');
       const file = await dataUrlToFile(item.dataUrl, item.name, item.mimeType);
-      if (watermarkImageUrl) URL.revokeObjectURL(watermarkImageUrl);
       setWatermarkFile(file);
       setWatermarkImageUrl(URL.createObjectURL(file));
       setActiveSavedWatermarkId(item.id);
@@ -776,7 +731,7 @@ export const BatchWatermarkPanel: React.FC = () => {
     } catch (error) {
       setWatermarkLibraryStatus(`应用常用水印失败：${getErrorMessage(error)}`);
     }
-  }, [requestPreviewLoad, watermarkImageUrl]);
+  }, [requestPreviewLoad]);
 
   const removeSavedWatermark = useCallback(async (item: SavedWatermark) => {
     if (!window.confirm(`删除常用水印“${item.name}”？`)) return;
@@ -901,27 +856,30 @@ export const BatchWatermarkPanel: React.FC = () => {
 
   const startProcessing = useCallback(async () => {
     setShowMoreSettings(true);
+    const refuse = (message: string) => {
+      setOutputSummary(null);
+      setStatus({ ...emptyStatus, skipped: selectedSkipped, errors: [message] });
+    };
     if (!entries.length) {
-      setStatus((prev) => ({ ...prev, errors: ['请先选择要加水印的图片或文件夹'] }));
+      refuse('请先选择要加水印的图片或文件夹');
       return;
     }
 
     if (watermarkType === 'text' && !textConfig.text.trim()) {
-      setStatus((prev) => ({ ...prev, errors: ['请先输入文字水印内容'] }));
+      refuse('请先输入文字水印内容');
       return;
     }
 
     if (watermarkType === 'image' && !watermarkFile) {
-      setStatus((prev) => ({ ...prev, errors: ['请先上传 logo、二维码或 PNG 水印图片'] }));
+      refuse('请先上传 logo、二维码或 PNG 水印图片');
       return;
     }
 
     const useDirectoryOutput = Boolean(outputDirectory && hasFileSystemAccess);
     if (!useDirectoryOutput && entries.length > maxZipFallbackImages) {
-      setStatus((prev) => ({
-        ...prev,
-        errors: [`当前选择了 ${entries.length} 张图片。为避免浏览器内存崩溃，超过 ${maxZipFallbackImages} 张时请先选择输出文件夹，不使用 ZIP fallback。`],
-      }));
+      refuse(`当前选择了 ${entries.length} 张图片。为避免浏览器内存崩溃，ZIP 下载最多 ${maxZipFallbackImages} 张，${
+        hasFileSystemAccess ? '请先点“选择输出位置”选一个文件夹' : '请分批处理，或改用 Chrome / Edge 并选择输出文件夹'
+      }。`);
       return;
     }
 
@@ -934,7 +892,7 @@ export const BatchWatermarkPanel: React.FC = () => {
 
     const initialWarnings = [
       SHOW_FILE_IMPORT_DEBUG ? getSkippedSummary(readStats) : '',
-      useDirectoryOutput ? '' : '未选择可写输出文件夹，已使用 ZIP fallback 导出',
+      useDirectoryOutput ? '' : '未选择输出文件夹，完成后将下载 ZIP',
     ].filter(Boolean) as string[];
 
     setStatus({
@@ -948,6 +906,7 @@ export const BatchWatermarkPanel: React.FC = () => {
     let loadedWatermarkImage: LoadedCanvasImage | undefined;
     let completedSuccess = 0;
     let completedFailed = 0;
+    const renders = new Map<number, Promise<{ result: RenderWatermarkResult } | { error: unknown }>>();
 
     try {
       if (watermarkType === 'image' && watermarkFile) {
@@ -964,24 +923,47 @@ export const BatchWatermarkPanel: React.FC = () => {
       };
 
       const rootName = outputRootName.trim() || `${sourceRootName}水印`;
-      const zipBuilder = useDirectoryOutput ? null : createZipBuilder();
+      let zipBuilder = useDirectoryOutput ? null : createZipBuilder();
+      let zipParts = 0;
+      const zipName = () => `${rootName}${zipParts ? `_第${zipParts + 1}部分` : ''}.zip`;
       const zipPaths = new Set<string>();
       const directoryRoot = useDirectoryOutput && outputDirectory
         ? await ensureDirectory(outputDirectory, [rootName])
         : null;
 
-      for (const entry of entries) {
+      // Never rejects, so a look-ahead render cannot surface as an unhandled rejection.
+      const renderEntry = async (entry: BatchImageEntry) => {
+        try {
+          const sourceFile = await getEntryFile(entry, controller.signal);
+          return { result: await renderWatermarkedImage(sourceFile, renderConfig, loadedWatermarkImage, controller.signal) };
+        } catch (error) {
+          return { error };
+        }
+      };
+
+      for (const [index, entry] of entries.entries()) {
         if (controller.signal.aborted) throw new DOMException('任务已取消', 'AbortError');
+        for (let next = index; next < Math.min(entries.length, index + maxRendersInFlight); next += 1) {
+          if (!renders.has(next)) renders.set(next, renderEntry(entries[next]));
+        }
         setStatus((prev) => ({ ...prev, currentFile: entry.relativePath || entry.name }));
 
         try {
-          const sourceFile = await getEntryFile(entry, controller.signal);
-          const result = await renderWatermarkedImage(sourceFile, renderConfig, loadedWatermarkImage, controller.signal);
+          // Results are consumed strictly in order, so file names stay deterministic.
+          const outcome = await renders.get(index)!;
+          renders.delete(index);
+          if ('error' in outcome) throw outcome.error;
+          const { result } = outcome;
           const relativePath = makeOutputRelativePath(entry, result.extension, outputOptions);
 
           if (directoryRoot) {
             await writeBlobToDirectory(directoryRoot, relativePath, result.blob);
           } else if (zipBuilder) {
+            if (!zipBuilder.canFit(result.blob)) {
+              downloadBlob(zipBuilder.toBlob(), zipName());
+              zipParts += 1;
+              zipBuilder = createZipBuilder();
+            }
             const zipPath = makeUniqueZipPath(`${rootName}/${relativePath}`, zipPaths);
             await zipBuilder.addFile(zipPath, result.blob);
           }
@@ -1008,15 +990,16 @@ export const BatchWatermarkPanel: React.FC = () => {
       }
 
       if (zipBuilder) {
-        const zipBlob = zipBuilder.toBlob();
-        downloadBlob(zipBlob, `${rootName}.zip`);
+        if (!zipBuilder.isEmpty) downloadBlob(zipBuilder.toBlob(), zipName());
         setResultDrawerOpen(true);
         setOutputSummary({
           success: completedSuccess,
           failed: completedFailed,
           skipped: selectedSkipped,
           outputMode: 'zip',
-          outputLocation: `${rootName}.zip（浏览器下载目录）`,
+          outputLocation: completedSuccess
+            ? `${rootName}.zip（浏览器下载目录${zipParts ? `，共 ${zipParts + 1} 个分卷` : ''}）`
+            : '没有成功的图片，未生成 ZIP',
           outputFolderName: rootName,
           copied: false,
         });
@@ -1040,7 +1023,7 @@ export const BatchWatermarkPanel: React.FC = () => {
           ...prev,
           cancelled: true,
           currentFile: '',
-          warnings: [...prev.warnings, '任务已取消，已完成的文件会保留'],
+          warnings: [useDirectoryOutput ? '任务已取消，已写入输出文件夹的图片会保留' : '任务已取消，未生成 ZIP'],
         }));
       } else {
         setStatus((prev) => ({
@@ -1050,6 +1033,7 @@ export const BatchWatermarkPanel: React.FC = () => {
         }));
       }
     } finally {
+      await Promise.all(renders.values()); // look-ahead renders still use the watermark
       loadedWatermarkImage?.close();
       abortControllerRef.current = null;
       setIsProcessing(false);
@@ -1093,9 +1077,10 @@ export const BatchWatermarkPanel: React.FC = () => {
     opacity: textConfig.opacity,
     lineHeight: 'normal',
     textShadow: textConfig.shadow
-      ? `0 ${Math.max(1, previewFontSize * 0.05)}px ${Math.max(3, previewFontSize * 0.12)}px rgba(15, 23, 42, 0.42)`
+      ? `${Math.max(1, previewFontSize * 0.035)}px ${Math.max(1, previewFontSize * 0.05)}px ${Math.max(3, previewFontSize * 0.12)}px rgba(15, 23, 42, 0.42)`
       : undefined,
-    WebkitTextStroke: textConfig.outline ? `${Math.max(2, previewFontSize * 0.08)}px rgba(15, 23, 42, 0.7)` : undefined,
+    WebkitTextStroke: textConfig.outline ? `${Math.max(2, previewFontSize * 0.08)}px ${getReadableContrastStroke(textConfig.color)}` : undefined,
+    paintOrder: 'stroke fill', // outline under the letters, as in the exported file
     padding: `${Math.max(
       textConfig.outline ? Math.max(2, previewFontSize * 0.08) / 2 : 0,
       textConfig.shadow ? Math.max(3, previewFontSize * 0.12) + Math.max(1, previewFontSize * 0.05) : 0
@@ -1176,13 +1161,13 @@ export const BatchWatermarkPanel: React.FC = () => {
             </button>
           )}
 
-          <input ref={imageInputRef} type="file" multiple accept={acceptedImageExtensions} className="hidden" onChange={handleImageInput} />
+          <input ref={imageInputRef} type="file" multiple accept={acceptedImageExtensions} className="hidden" onChange={(event) => handleFileListInput(event, 'files')} />
           <input
             ref={folderInputRef}
             type="file"
             multiple
             className="hidden"
-            onChange={handleFallbackFolderInput}
+            onChange={(event) => handleFileListInput(event, 'webkitdirectory')}
             {...{ webkitdirectory: '' }}
           />
 
@@ -1342,10 +1327,10 @@ export const BatchWatermarkPanel: React.FC = () => {
           <button
             type="button"
             onClick={handleAdvancedPickSourceFolder}
-            disabled={isProcessing || isReadingFolder || isReadingAdvancedFolder}
+            disabled={isProcessing || isReadingFolder}
             className="text-xs font-semibold text-slate-500 hover:text-violet-700 disabled:opacity-50"
           >
-            {isReadingAdvancedFolder ? '正在读取文件夹…' : '高级选择文件夹'}
+            {isReadingFolder ? '正在读取…' : '高级选择文件夹'}
           </button>
           <h4 className="text-xs font-bold text-slate-500">水印类型</h4>
           <div className="grid grid-cols-2 gap-2">
@@ -1685,6 +1670,17 @@ export const BatchWatermarkPanel: React.FC = () => {
                   {showErrors && status.errors.length > 0 && <div className="max-h-32 overflow-auto rounded-lg border border-rose-100 bg-rose-50 p-3 text-[11px] text-rose-700">{status.errors.map((error, index) => <div key={`${error}-${index}`} className="break-words">{error}</div>)}</div>}
                 </div>
               ) : null}
+            </div>
+          </ProcessingResultDrawer>
+        )}
+        {!isProcessing && !outputSummary && (status.errors.length > 0 || status.warnings.length > 0) && (
+          <ProcessingResultDrawer>
+            <div role="alert" data-testid="batch-watermark-notice" className={`mx-auto flex max-h-40 max-w-3xl items-start gap-2 overflow-y-auto rounded-xl border p-3 text-xs font-semibold shadow-lg ${status.errors.length ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-amber-200 bg-amber-50 text-amber-800'}`}>
+              <AlertCircle size={16} className="shrink-0" />
+              <div className="min-w-0 flex-1 space-y-1 break-words">
+                {[...status.errors, ...status.warnings].map((message, index) => <div key={`${message}-${index}`}>{message}</div>)}
+              </div>
+              <button type="button" aria-label="关闭提示" onClick={() => setStatus((prev) => ({ ...prev, errors: [], warnings: [] }))} className="shrink-0"><X size={16} /></button>
             </div>
           </ProcessingResultDrawer>
         )}
